@@ -27,6 +27,8 @@ vi.mock("../../lib/clients/jina.js", () => ({
 }));
 
 import {
+  buildDifferentialCriticUserPrompt,
+  buildWriterRevisionContext,
   calculateMonotonicScore,
   detectDeterministicDraftRegressions,
   processDifferentialEvaluation,
@@ -36,6 +38,24 @@ import * as newsNodes from "../../lib/agents/news/nodes.js";
 import * as socialNodes from "../../lib/agents/social_media/nodes.js";
 import * as topicNodes from "../../lib/agents/topic/nodes.js";
 import * as clickbaitNodes from "../../lib/agents/clickbait/nodes.js";
+import {
+  NEWS_CRITIC_PROMPT,
+  NEWS_DIFFERENTIAL_CRITIC_PROMPT,
+} from "../../lib/agents/news/prompts.js";
+import {
+  SOCIAL_MEDIA_CRITIC_PROMPT,
+  SOCIAL_MEDIA_DIFFERENTIAL_CRITIC_PROMPT,
+} from "../../lib/agents/social_media/prompts.js";
+import {
+  TOPIC_VIRALITY_CRITIC_PROMPT,
+  TOPIC_DIFFERENTIAL_CRITIC_PROMPT,
+} from "../../lib/agents/topic/prompts.js";
+import {
+  CLIFFHANGER_WRITER_PROMPT,
+  CLICKBAIT_CRITIC_PROMPT,
+  CLICKBAIT_DIFFERENTIAL_CRITIC_PROMPT,
+} from "../../lib/agents/clickbait/prompts.js";
+import { validateThreadDraftContent } from "../../lib/agents/tools.js";
 import * as newsTools from "../../lib/agents/news/tools.js";
 import { extractDiscoveryTopic, DialecticRetrievalNode } from "../../lib/agents/discovery/nodes.js";
 import { executeDialecticRetrieval } from "../../lib/agents/discovery/retrieval.js";
@@ -272,6 +292,257 @@ describe("Section 3 - Differential Critic & Surgical Rewrite Safeguards", () => 
     expect(userMsg).toContain("<TARGET_URL>\nhttps://example.com/news/target-story\n</TARGET_URL>");
     expect(userMsg).toContain("<ARTICLE_TITLE>\nAuthoritative Target Headline\n</ARTICLE_TITLE>");
     expect(res.article_title).toBe("Authoritative Target Headline");
+  });
+
+  test("prompt builders emit explicit 1-based post_index and char_count objects in <THREAD> and <PREVIOUS_THREAD_DRAFT>", () => {
+    const previousDraft = ["First post hook", "Second post proof"];
+    const currentDraft = ["First post hook", "Second post proof rewritten with data"];
+
+    const writerCtx = buildWriterRevisionContext({
+      threadDraft: currentDraft,
+      critique: "Tighten post 2.",
+      postCritiques: [
+        { post_index: 2, critique: "Missing metric", fix_directive: "Add concrete %", status: "open" },
+      ],
+      characterCritique: "",
+      guidance: "",
+    });
+    expect(writerCtx.previousDraftContext).toContain('"post_index": 1');
+    expect(writerCtx.previousDraftContext).toContain(`"char_count": ${currentDraft[0].length}`);
+    expect(writerCtx.previousDraftContext).toContain('"post_index": 2');
+    expect(writerCtx.previousDraftContext).toContain(`"char_count": ${currentDraft[1].length}`);
+
+    const criticPrompt = buildDifferentialCriticUserPrompt({
+      iterations: 1,
+      priorActionableCritiques: [
+        { post_index: 2, critique: "Missing metric", fix_directive: "Add concrete %", status: "open" },
+      ],
+      threadDraft: currentDraft,
+      previousThreadDraft: previousDraft,
+      sourceContext: "<SOURCE_MATERIAL>\nFacts\n</SOURCE_MATERIAL>",
+    });
+    expect(criticPrompt).toContain("<PREVIOUS_THREAD_DRAFT>");
+    expect(criticPrompt).toContain("<THREAD>");
+    expect(criticPrompt).toContain('"post_index": 1');
+    expect(criticPrompt).toContain('"post_index": 2');
+    expect(criticPrompt).toContain(`"char_count": ${previousDraft[1].length}`);
+    expect(criticPrompt).toContain(`"char_count": ${currentDraft[1].length}`);
+    expect(criticPrompt).toContain("Post 2: Missing metric");
+  });
+
+  test("processDifferentialEvaluation recovers from 0-based post_index cross-wiring (trace k1755we4wpjmyvqjcc1w7jcj2n8jwfk8) and drops false <=500 char penalties", () => {
+    // Reproduce 6-post clickbait trace: Posts 1..4 clean (except Post 1 em-dash for new_violation test),
+    // Post 5 is 298 chars (valid <= 500) with repetition, Post 6 is clean.
+    const post5Text = `${"Repetitive closer phrasing. ".repeat(9)}Extra factual proof closing cleanly.`;
+    expect(post5Text.length).toBeGreaterThan(280);
+    expect(post5Text.length).toBeLessThanOrEqual(500);
+
+    const previousDraft = [
+      "Post 1 opening hook",
+      "Post 2 escalating point",
+      "Post 3 structural mechanism",
+      "Post 4 concrete numbers",
+      "Post 5 outdated closing claim",
+      "Post 6 weak call to action",
+    ];
+    const currentDraft = [
+      "Post 1 opening hook — updated cadence",
+      "Post 2 escalating point",
+      "Post 3 structural mechanism",
+      "Post 4 concrete numbers",
+      post5Text,
+      "Post 6 sharp payoff closing line",
+    ];
+
+    const evalResult = processDifferentialEvaluation({
+      threadDraft: currentDraft,
+      previousThreadDraft: previousDraft,
+      editablePostIndices: [1, 5, 6],
+      iterations: 1,
+      previousScore: 76,
+      priorActionableCritiques: [
+        { post_index: 5, critique: "Missing payoff framing", fix_directive: "Ground Post 5 outcome", status: "open" },
+        { post_index: 6, critique: "Weak ending beat", fix_directive: "Sharpen final payoff", status: "open" },
+      ],
+      structuredResponse: {
+        overall_critique: "Prior issues fixed, spotted remaining mechanical/repetition gaps.",
+        // DeepSeek emits 0-based indices (4 for Post 5, 5 for Post 6) with explicit "Post N:" prefixes
+        issue_evaluations: [
+          {
+            post_index: 4,
+            prior_issue: "Post 5: Missing payoff framing",
+            status: "resolved",
+            reasoning: "Post 5 now grounds the outcome.",
+          },
+          {
+            post_index: 5,
+            prior_issue: "Post 6: Weak ending beat",
+            status: "resolved",
+            reasoning: "Post 6 delivers a sharp payoff.",
+          },
+        ],
+        new_violations: [
+          // 0-based index 0 -> should normalize to 1-based Post 1 instead of being dropped out of bounds
+          { post_index: 0, violation_type: "em_dash", critique: "Em dash detected in opening", fix_directive: "Replace em dash" },
+          // 0-based index 4 -> must shift to Post 5 (NOT contaminate clean Post 4)
+          { post_index: 4, violation_type: "repetition", critique: "Repeated closing phrasing", fix_directive: "Trim duplicate phrase" },
+          // False character_limit alarm on Post 5 (<= 500 chars) -> must be dropped mechanically
+          { post_index: 4, violation_type: "character_limit", critique: "Post exceeds 280 chars", fix_directive: "Shorten below 280" },
+        ],
+        suggested_score: 78,
+      },
+    });
+
+    const lastAudit = evalResult.audit_history[evalResult.audit_history.length - 1];
+    const resolvedPrior = lastAudit.post_critiques.filter((pc) => pc.status === "resolved");
+    expect(resolvedPrior.map((pc) => pc.post_index)).toEqual([5, 6]);
+
+    // Active post_critiques must map to Posts [1, 5], NEVER Post 4, and must drop false character_limit
+    expect(evalResult.is_approved).toBe(false);
+    expect(evalResult.post_critiques.map((pc) => pc.post_index)).toEqual([1, 5]);
+    expect(evalResult.post_critiques.some((pc) => pc.post_index === 4)).toBe(false);
+    expect(evalResult.post_critiques.some((pc) => pc.critique.includes("280 chars"))).toBe(false);
+  });
+
+  test("processDifferentialEvaluation retains latest unresolved reasoning without stacking and respects genuine 1-based matches", () => {
+    const draft = ["Hook 1", "Body 2", "Body 3", "Body 4 missing proof", "Closer 5"];
+
+    // Iteration 1 unresolved: appends [Still Unresolved]: reasoning
+    const iter1 = processDifferentialEvaluation({
+      threadDraft: draft,
+      previousThreadDraft: ["Hook 1", "Body 2", "Body 3", "Old Body 4", "Old Closer 5"],
+      iterations: 1,
+      previousScore: 74,
+      priorActionableCritiques: [
+        { post_index: 4, critique: "Missing source metric", fix_directive: "Cite exact ARR number", status: "open" },
+        { post_index: 5, critique: "Weak closer", fix_directive: "Add crisp takeaway", status: "open" },
+      ],
+      structuredResponse: {
+        overall_critique: "Post 5 fixed; Post 4 still lacks exact metric.",
+        issue_evaluations: [
+          {
+            post_index: 4,
+            prior_issue: "Missing source metric",
+            status: "unresolved",
+            reasoning: "Still mentions growth qualitatively without dollar ARR.",
+          },
+          {
+            post_index: 5,
+            prior_issue: "Weak closer",
+            status: "resolved",
+            reasoning: "Takeaway is sharp now.",
+          },
+        ],
+        new_violations: [],
+        suggested_score: 80,
+      },
+    });
+
+    expect(iter1.post_critiques).toHaveLength(1);
+    expect(iter1.post_critiques[0].post_index).toBe(4);
+    expect(iter1.post_critiques[0].fix_directive).toBe(
+      "Cite exact ARR number\n[Still Unresolved]: Still mentions growth qualitatively without dollar ARR."
+    );
+
+    // Iteration 2 still unresolved: replaces previous [Still Unresolved] note instead of stacking
+    const iter2 = processDifferentialEvaluation({
+      threadDraft: draft,
+      previousThreadDraft: draft,
+      iterations: 2,
+      previousScore: iter1.virality_score,
+      priorActionableCritiques: iter1.post_critiques,
+      structuredResponse: {
+        overall_critique: "Post 4 changed phrasing but still skipped the ARR figure.",
+        issue_evaluations: [
+          {
+            post_index: 4,
+            prior_issue: "Missing source metric",
+            status: "unresolved",
+            reasoning: "Used revenue multiple instead of the $42M ARR figure.",
+          },
+        ],
+        new_violations: [],
+        suggested_score: 81,
+      },
+    });
+
+    expect(iter2.post_critiques).toHaveLength(1);
+    expect(iter2.post_critiques[0].fix_directive).toBe(
+      "Cite exact ARR number\n[Still Unresolved]: Used revenue multiple instead of the $42M ARR figure."
+    );
+  });
+
+  test("all pipeline differential critic prompts enforce 1-based post_index and >500 character_limit ceiling", () => {
+    for (const prompt of [
+      NEWS_DIFFERENTIAL_CRITIC_PROMPT,
+      SOCIAL_MEDIA_DIFFERENTIAL_CRITIC_PROMPT,
+      TOPIC_DIFFERENTIAL_CRITIC_PROMPT,
+      CLICKBAIT_DIFFERENTIAL_CRITIC_PROMPT,
+    ]) {
+      expect(prompt).toContain("STRICT INDEXING & LENGTH RULES");
+      expect(prompt).toContain("1-based");
+      expect(prompt).toContain("char_count > 500");
+      expect(prompt).toContain("char_count <= 500");
+    }
+  });
+
+  test("validator and differential regressions block clickbait template slop while allowing clean instructional prose", () => {
+    const sloppyDraft = [
+      "189 passengers returned after 35 minutes. Here's where things got completely out of hand:",
+      "Inspectors opened the logbook. What they found made everyone freeze:",
+      "The billing rule sat in fine print. The reason why will make every viewer wince:",
+      "Here is how to spot the exclusion before renewal.",
+    ];
+    const validation = validateThreadDraftContent({ thread_draft: sloppyDraft });
+    expect(validation.isValid).toBe(false);
+    expect(validation.errors).toHaveLength(4);
+
+    // Deterministic regression detector also flags template slop on rewritten posts cleanly
+    const diffRes = processDifferentialEvaluation({
+      threadDraft: sloppyDraft,
+      previousThreadDraft: ["Hook 1", "Body 2", "Body 3", "Closer 4"],
+      iterations: 1,
+      previousScore: 76,
+      priorActionableCritiques: [
+        { post_index: 1, critique: "Weak hook ending", fix_directive: "Add open loop", status: "open" },
+      ],
+      structuredResponse: {
+        overall_critique: "Fixed.",
+        issue_evaluations: [
+          { post_index: 1, prior_issue: "Weak hook ending", status: "resolved", reasoning: "Updated." },
+        ],
+        new_violations: [],
+        suggested_score: 90,
+      },
+    });
+    expect(diffRes.is_approved).toBe(false);
+    expect(diffRes.post_critiques.some((pc) => pc.critique.includes("banned_phrase"))).toBe(true);
+
+    // Legitimate non-slop tutorial / technical prose is allowed
+    const cleanValidation = validateThreadDraftContent({
+      thread_draft: [
+        "12ms latency dropped to 3ms after pooling connections.",
+        "Careful indexing will make every query faster without extra RAM.",
+        "Follow these steps to configure automated backups safely.",
+      ],
+    });
+    expect(cleanValidation.isValid).toBe(true);
+  });
+
+  test("clickbait writer prompt bans canned cliffhangers and all Iter-1 critic prompts guide authenticity verification with source precedence", () => {
+    expect(CLIFFHANGER_WRITER_PROMPT).toContain("NEVER use canned template fillers");
+    expect(CLIFFHANGER_WRITER_PROMPT).not.toContain("MICRO-CLIFFHANGER ENDINGS");
+
+    for (const prompt of [
+      NEWS_CRITIC_PROMPT,
+      SOCIAL_MEDIA_CRITIC_PROMPT,
+      TOPIC_VIRALITY_CRITIC_PROMPT,
+      CLICKBAIT_CRITIC_PROMPT,
+    ]) {
+      expect(prompt).toContain("content_authenticity_checker");
+      expect(prompt).toContain("<SOURCE_MATERIAL>");
+      expect(prompt).toContain("FACTUAL VERIFICATION & SOURCE PRECEDENCE");
+    }
   });
 });
 

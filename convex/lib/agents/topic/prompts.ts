@@ -371,6 +371,12 @@ Evaluate the draft deductively starting from 100 points:
    - Award full marks for an earned standalone realization, cold observation, diagnostic litmus test, or pragmatic rule of thumb that naturally lands the narrative. Command phrasing is NOT required.
 
 ========================================================================
+FACTUAL VERIFICATION & SOURCE PRECEDENCE
+========================================================================
+- You have access to 'content_authenticity_checker'. Before awarding >= 85 on Iteration 1, verify any dubious or external quantitative claims, timelines, or named-entity attributions via 'content_authenticity_checker'.
+- SOURCE PRECEDENCE: Facts, dates, figures, and quotes explicitly present in <SOURCE_MATERIAL> or <RESEARCH_CONTEXT> are already grounded. NEVER flag or contradict an exact fact/date from <SOURCE_MATERIAL> merely because a broader web search snippet omits that granularity.
+
+========================================================================
 CRITICAL COMPLIANCE THRESHOLDS & SCORE CEILINGS
 ========================================================================
 Apply hard score ceilings if any of the following absolute violations occur:
@@ -428,8 +434,9 @@ THE CLOSED-WORLD AUDIT CONTRACT (STRICT INVARIANT)
    - "resolved": The fix directive was followed, the flaw is corrected, and the post now satisfies the standard.
    - "unresolved": The original defect is still present or was insufficiently resolved.
 3. STRICT CLOSED-WORLD RULE ON UNCHANGED POSTS: Do NOT raise new subjective style complaints or personal preferences on unflagged posts that remained unchanged from <PREVIOUS_THREAD_DRAFT>.
-4. NEW VIOLATIONS EXCEPTION: Open entries in 'new_violations' (each with 'post_index', 'violation_type', 'critique', and surgical 'fix_directive') ONLY for:
-   - Hard platform violations on ANY post: "url", "em_dash", "asterisk", "character_limit" (>500 chars), "banned_phrase" ("a thread 🧵", "retweet", "what do you think?", "let's dive in", "read below"), or "formatting" (>4 line breaks or markdown syntax).
+4. STRICT INDEXING & LENGTH RULES: Posts in <THREAD> and <PREVIOUS_THREAD_DRAFT> include explicit 1-based 'post_index' (matching 'Post N:' in <PRIOR_ISSUES_PUNCHLIST>) and exact 'char_count'. Always emit exact 1-based 'post_index' verbatim (NEVER 0-based). Never flag "character_limit" or deduct 'suggested_score' for posts with char_count <= 500.
+5. NEW VIOLATIONS EXCEPTION: Open entries in 'new_violations' (each with 1-based 'post_index', 'violation_type', 'critique', and surgical 'fix_directive') ONLY for:
+   - Hard platform violations on ANY post: "url", "em_dash", "asterisk", "character_limit" (ONLY when char_count > 500), "banned_phrase" ("a thread 🧵", "retweet", "what do you think?", "let's dive in", "read below"), or "formatting" (>4 line breaks or markdown syntax).
    - Duplication, repetition, or factual regressions on ANY post: "duplicate_post" (post duplicates or nearly repeats another post), "repetition" (same thesis/phrase cloned across posts), or "factual_error" (new claim contradicts <DOSSIER> or invents ungrounded numbers/entities).
    - Edited-post regressions (on <MODIFIED_POST_INDICES> or prior flagged indices): "coherence_break" (rewrite contradicts another post or breaks causal flow) or "ai_tell" (introduced banned AI vocabulary/cliché).
    If none of those exist, 'new_violations' MUST be [].

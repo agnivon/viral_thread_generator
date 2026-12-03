@@ -263,6 +263,11 @@ async function runGraphWithLifecycle(
         generation_status: "failed",
         failure_reason,
       });
+      try {
+        await awaitAllCallbacks();
+      } catch (flushErr) {
+        console.warn("[runGraphWithLifecycle] LangSmith callback flush failed on error:", flushErr);
+      }
       throw e;
     }
   });

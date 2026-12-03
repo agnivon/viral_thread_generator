@@ -9,7 +9,7 @@ import { BaseMessage, AIMessage, AIMessageChunk } from "@langchain/core/messages
 import { ChatResult, ChatGenerationChunk } from "@langchain/core/outputs";
 import { CallbackManagerForLLMRun } from "@langchain/core/callbacks/manager";
 import { Runnable, RunnableConfig } from "@langchain/core/runnables";
-import { createAgent } from "langchain";
+import { createAgent, ProviderStrategy, providerStrategy } from "langchain";
 import { z } from "zod";
 import {
   modelCircuitBreaker,
@@ -227,16 +227,12 @@ export async function invokeWithFallbacks<RunInput = unknown, RunOutput = unknow
     }
 
     const attemptController = new AbortController();
-    let attemptSignal: AbortSignal = attemptController.signal;
+    const attemptSignal: AbortSignal = attemptController.signal;
     let onParentAbort: (() => void) | undefined;
 
     if (parentSignal) {
-      if (typeof AbortSignal.any === "function") {
-        attemptSignal = AbortSignal.any([parentSignal, attemptController.signal]);
-      } else {
-        onParentAbort = () => attemptController.abort(parentSignal.reason);
-        parentSignal.addEventListener("abort", onParentAbort, { once: true });
-      }
+      onParentAbort = () => attemptController.abort(parentSignal.reason);
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
     }
 
     const hasRemainingOuterAlternative =
@@ -555,6 +551,75 @@ function getCandidateProvider(candidate: AgentCandidate): string {
   return "default";
 }
 
+function loosenSchemaAdditionalProperties(node: unknown): unknown {
+  if (Array.isArray(node)) {
+    return node.map((item) => loosenSchemaAdditionalProperties(item));
+  }
+  if (!node || typeof node !== "object") {
+    return node;
+  }
+  const copy: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node)) {
+    // DeepSeek json_object mode does not enforce additionalProperties: false at decode time and
+    // occasionally emits benign keys like "type": "json_object" or "status_reason".
+    if (key === "additionalProperties" && value === false) {
+      continue;
+    }
+    copy[key] = loosenSchemaAdditionalProperties(value);
+  }
+  return copy;
+}
+
+function stripJsonCodeFences(raw: string): string {
+  const trimmed = raw.trim();
+  const fencedMatch = trimmed.match(/^```(?:json)?\s*\r?\n?([\s\S]*?)\r?\n?```$/i);
+  return fencedMatch ? fencedMatch[1].trim() : trimmed;
+}
+
+type JsonSchemaFormat = Extract<Parameters<typeof providerStrategy>[0], { type: string }>;
+
+function isJsonSchemaFormat(node: unknown): node is JsonSchemaFormat {
+  return (
+    typeof node === "object" &&
+    node !== null &&
+    !Array.isArray(node) &&
+    "type" in node &&
+    typeof node.type === "string"
+  );
+}
+
+function relaxDeepSeekProviderFormat(format: unknown): unknown {
+  if (!(format instanceof ProviderStrategy)) {
+    return format;
+  }
+  const relaxedSchema = loosenSchemaAdditionalProperties(format.schema);
+  if (!isJsonSchemaFormat(relaxedSchema)) {
+    return format;
+  }
+  const relaxed = providerStrategy({ schema: relaxedSchema, strict: false });
+  const baseParse = relaxed.parse.bind(relaxed);
+  relaxed.parse = (response: AIMessage): unknown => {
+    const direct = baseParse(response);
+    if (direct !== undefined) {
+      return direct;
+    }
+    if (typeof response.content === "string") {
+      const cleaned = stripJsonCodeFences(response.content);
+      if (cleaned !== response.content) {
+        const cleanedMessage = new AIMessage({
+          content: cleaned,
+          additional_kwargs: response.additional_kwargs,
+          response_metadata: response.response_metadata,
+          id: response.id,
+        });
+        return baseParse(cleanedMessage);
+      }
+    }
+    return undefined;
+  };
+  return relaxed;
+}
+
 export function buildAgents<T extends Record<string, unknown> = Record<string, unknown>>(
   models: AgentCandidate[],
   config: AgentConfig
@@ -583,13 +648,17 @@ export function buildAgents<T extends Record<string, unknown> = Record<string, u
 
     return groups.map((group) => {
       const fallbackModel = new FallbackChatModel(group.candidates);
+      const effectiveFormat =
+        group.provider === "deepseek"
+          ? relaxDeepSeekProviderFormat(group.format)
+          : group.format;
 
-      const agent = group.format !== undefined
+      const agent = effectiveFormat !== undefined
         ? createAgent({
             model: fallbackModel,
             tools: config.tools || [],
             systemPrompt: config.systemPrompt,
-            responseFormat: group.format as never,
+            responseFormat: effectiveFormat as never,
           })
         : createAgent({
             model: fallbackModel,
@@ -803,9 +872,39 @@ export const BANNED_ENGAGEMENT_PHRASES = [
   "remember to",
   "let's look at",
   "here's the deal",
+  "here's where things got completely out of hand",
+  "here is where things got completely out of hand",
+  "here's where it gets ugly",
+  "here is where it gets ugly",
+  "here is where things got much worse",
+  "here's where things got much worse",
+  "made everyone freeze",
   "retweet",
   "like and follow",
 ];
+
+const BANNED_TEMPLATE_PATTERNS: readonly RegExp[] = [
+  /\bwill make every\s+[\w-]+\s+wince\b/i,
+  /\bhere(?:'s| is) how to (?:spot|protect your)\b/i,
+];
+
+/**
+ * Finds the first matching banned engagement phrase or canned clickbait template cliché.
+ */
+export function findBannedPhraseMatch(postText: string): string | undefined {
+  const lower = postText.toLowerCase();
+  const exactMatch = BANNED_ENGAGEMENT_PHRASES.find((phrase) => lower.includes(phrase));
+  if (exactMatch) {
+    return exactMatch;
+  }
+  for (const pattern of BANNED_TEMPLATE_PATTERNS) {
+    const match = postText.match(pattern);
+    if (match?.[0]) {
+      return match[0];
+    }
+  }
+  return undefined;
+}
 
 export interface ActionablePostCritique {
   post_index: number;
@@ -1094,11 +1193,12 @@ export function calculateMonotonicScore(options: CalculateMonotonicScoreOptions)
       // Do NOT snap an explicitly low critic score (< 85) across the 85-point pass line.
       calculatedScore = Math.min(84, Math.max(safePrev, safeSuggested));
     } else {
-      // Passing floor (>= 88) when all prior issues are resolved with zero violations and critic concurs (>= 85)
-      calculatedScore = Math.max(safePrev + 10, 88);
-      if (safeSuggested !== undefined) {
-        calculatedScore = Math.max(calculatedScore, safeSuggested);
-      }
+      // Honor explicit critic scores (>= 85) without artificial +10 inflation to 100 on minor polish passes,
+      // while enforcing the >= 88 full-resolution floor and Score_N >= Score_{N-1} monotonicity.
+      calculatedScore =
+        safeSuggested !== undefined
+          ? Math.max(safePrev, safeSuggested, 88)
+          : Math.max(safePrev + 10, 88);
     }
   } else {
     // Proportional progress credit based on fraction of resolved issues
@@ -1250,6 +1350,22 @@ export function buildHookWriterContext({
 }
 
 /**
+ * Formats thread posts as 1-based indexed JSON entries with explicit char_count
+ * so models never default to 0-based array indices or confuse 280 vs 500 ceilings.
+ */
+function formatIndexedThreadPosts(posts: string[]): string {
+  return JSON.stringify(
+    posts.map((text, idx) => ({
+      post_index: idx + 1,
+      char_count: text.length,
+      text,
+    })),
+    null,
+    2
+  );
+}
+
+/**
  * Combines differential critic post critiques and character validator errors
  * to determine surgical post-pinning indices and formatted context strings.
  */
@@ -1267,7 +1383,7 @@ export function buildWriterRevisionContext(params: {
 }) {
   const previousDraftContext =
     params.threadDraft && params.threadDraft.length > 0
-      ? `\n\n<PREVIOUS_THREAD_DRAFT>\n${JSON.stringify(params.threadDraft, null, 2)}\n</PREVIOUS_THREAD_DRAFT>`
+      ? `\n\n<PREVIOUS_THREAD_DRAFT>\n${formatIndexedThreadPosts(params.threadDraft)}\n</PREVIOUS_THREAD_DRAFT>`
       : "";
   const critiqueContext = params.critique
     ? `\n\n<CRITIQUE_TO_ADDRESS>\n${params.critique}\n</CRITIQUE_TO_ADDRESS>`
@@ -1372,7 +1488,7 @@ export function buildDifferentialCriticUserPrompt({
 
   const prevDraftBlock =
     Array.isArray(previousThreadDraft) && previousThreadDraft.length > 0
-      ? `\n\n<PREVIOUS_THREAD_DRAFT>\n${JSON.stringify(previousThreadDraft, null, 2)}\n</PREVIOUS_THREAD_DRAFT>`
+      ? `\n\n<PREVIOUS_THREAD_DRAFT>\n${formatIndexedThreadPosts(previousThreadDraft)}\n</PREVIOUS_THREAD_DRAFT>`
       : "";
 
   const modifiedBlock =
@@ -1380,7 +1496,7 @@ export function buildDifferentialCriticUserPrompt({
       ? `\n\n<MODIFIED_POST_INDICES>\n${modifiedIndices.map((idx) => `Post ${idx}`).join(", ")}\n</MODIFIED_POST_INDICES>`
       : "";
 
-  return `<CURRENT_ITERATION_ATTEMPT>\n${iterations + 1}\n</CURRENT_ITERATION_ATTEMPT>${sourceContext}${extraContext}${deltaContext}\n\n<PRIOR_ISSUES_PUNCHLIST>\n${priorPunchlistStr}\n</PRIOR_ISSUES_PUNCHLIST>${prevDraftBlock}${modifiedBlock}\n\n<THREAD>\n${JSON.stringify(threadDraft, null, 2)}\n</THREAD>${guidanceContext}`;
+  return `<CURRENT_ITERATION_ATTEMPT>\n${iterations + 1}\n</CURRENT_ITERATION_ATTEMPT>${sourceContext}${extraContext}${deltaContext}\n\n<PRIOR_ISSUES_PUNCHLIST>\n${priorPunchlistStr}\n</PRIOR_ISSUES_PUNCHLIST>${prevDraftBlock}${modifiedBlock}\n\n<THREAD>\n${formatIndexedThreadPosts(threadDraft)}\n</THREAD>${guidanceContext}`;
 }
 
 const MECHANICAL_VIOLATION_TYPES = new Set([
@@ -1454,8 +1570,7 @@ export function verifyMechanicalViolation(postText: string, violationType: strin
     return lineBreaks > 4 || postText.length > 500 || hasMarkdown;
   }
   if (vType === "banned_phrase") {
-    const lower = postText.toLowerCase();
-    return BANNED_ENGAGEMENT_PHRASES.some((phrase) => lower.includes(phrase));
+    return findBannedPhraseMatch(postText) !== undefined;
   }
   return false;
 }
@@ -1581,12 +1696,38 @@ export interface DifferentialEvaluationResult {
   audit_history: AuditHistoryEntry[];
 }
 
+const UNRESOLVED_GAP_MARKER = "\n[Still Unresolved]: ";
+
+function extractExplicitPostIndex(text: string | undefined): number | undefined {
+  if (!text) return undefined;
+  const match = text.match(/^\s*post\s+(\d+)\b/i);
+  if (!match) return undefined;
+  const parsed = parseInt(match[1], 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function stripLeadingPostLabel(text: string): string {
+  return text.replace(/^\s*post\s+\d+\s*[:–—-]\s*/i, "").trim().toLowerCase();
+}
+
+function doesIssueTextMatch(evalIssue: string | undefined, priorCritique: string | undefined): boolean {
+  const evalText = stripLeadingPostLabel(evalIssue || "");
+  const priorText = stripLeadingPostLabel(priorCritique || "");
+  return Boolean(
+    evalText &&
+      priorText &&
+      (evalText === priorText || priorText.includes(evalText) || evalText.includes(priorText))
+  );
+}
+
 /**
  * Reconciles differential critic evaluations for Iteration >= 2 across all thread factories.
  * Enforces:
  * - Pillar 2 (Change-Scoped Closed-World Audit): Unchanged, unflagged posts are shielded from
  *   subjective style churn, while flagged/rewritten posts, factual regressions, repetition,
  *   and deterministic duplicates/platform defects are strictly caught.
+ * - Defensive index normalization: Recovers 0-based `post_index` slips cleanly using explicit
+ *   `"Post N:"` text labels before positional fallbacks.
  * - Pillar 3 (Algorithmic Score Monotonicity): Guaranteed floor Score_N >= Score_{N-1} without
  *   synthetically inflating weak (< 85 suggested) drafts into automatic approval.
  * - Pillar 4 (Pareto Checkpointing): Tracks best performing thread draft and score frontier.
@@ -1614,30 +1755,58 @@ export function processDifferentialEvaluation(
     suggested_score,
   } = structuredResponse;
 
-  // 1. Map prior issues and evaluate ONLY legitimate punchlist items (Pillar 2: Closed-World Invariant)
+  // 1. Map prior issues across 3 priority passes so 0-based slips ("Post 6" with post_index=5) never cross-wire
   const remainingIndices = new Set(priorActionableCritiques.map((_, i) => i));
-  const normalizeIssueKey = (text: string) => text.trim().toLowerCase();
-
-  // Match each evaluation from the model to the exact prior issue (same post_index + closest issue text)
   const matchedPriorIndices = new Map<number, (typeof issue_evaluations)[0]>();
-  for (const evalItem of issue_evaluations) {
-    const evalText = normalizeIssueKey(evalItem.prior_issue || "");
-    let matchedIdx: number | undefined;
+  const matchedEvalIndices = new Set<number>();
+  let exactIndexMatchCount = 0;
+  let minusOneShiftMatchCount = 0;
 
+  // Pass 1: Strict post_index + prior_issue text match
+  for (let eIdx = 0; eIdx < issue_evaluations.length; eIdx++) {
+    const evalItem = issue_evaluations[eIdx];
     for (const idx of remainingIndices) {
       const prior = priorActionableCritiques[idx];
-      if (prior.post_index !== evalItem.post_index) continue;
-      const priorText = normalizeIssueKey(prior.critique || "");
-      if (evalText && priorText && (evalText === priorText || priorText.includes(evalText) || evalText.includes(priorText))) {
-        matchedIdx = idx;
+      if (prior.post_index === evalItem.post_index && doesIssueTextMatch(evalItem.prior_issue, prior.critique)) {
+        remainingIndices.delete(idx);
+        matchedPriorIndices.set(idx, evalItem);
+        matchedEvalIndices.add(eIdx);
+        exactIndexMatchCount++;
         break;
       }
     }
+  }
 
-    // Fallback to first unmatched prior issue on that post_index if wording drifted
+  // Pass 2: Recover explicit "Post K:" prefix or -1 off-by-one shift with matching text
+  for (let eIdx = 0; eIdx < issue_evaluations.length; eIdx++) {
+    if (matchedEvalIndices.has(eIdx)) continue;
+    const evalItem = issue_evaluations[eIdx];
+    const explicitIdx = extractExplicitPostIndex(evalItem.prior_issue);
+    let matchedIdx: number | undefined;
+
+    if (explicitIdx !== undefined) {
+      for (const idx of remainingIndices) {
+        const prior = priorActionableCritiques[idx];
+        if (prior.post_index === explicitIdx && doesIssueTextMatch(evalItem.prior_issue, prior.critique)) {
+          matchedIdx = idx;
+          break;
+        }
+      }
+    }
+
+    if (matchedIdx === undefined && explicitIdx !== undefined && evalItem.post_index === explicitIdx - 1) {
+      for (const idx of remainingIndices) {
+        if (priorActionableCritiques[idx].post_index === explicitIdx) {
+          matchedIdx = idx;
+          break;
+        }
+      }
+    }
+
     if (matchedIdx === undefined) {
       for (const idx of remainingIndices) {
-        if (priorActionableCritiques[idx].post_index === evalItem.post_index) {
+        const prior = priorActionableCritiques[idx];
+        if (prior.post_index === evalItem.post_index + 1 && doesIssueTextMatch(evalItem.prior_issue, prior.critique)) {
           matchedIdx = idx;
           break;
         }
@@ -1647,8 +1816,37 @@ export function processDifferentialEvaluation(
     if (matchedIdx !== undefined) {
       remainingIndices.delete(matchedIdx);
       matchedPriorIndices.set(matchedIdx, evalItem);
+      matchedEvalIndices.add(eIdx);
+      if (priorActionableCritiques[matchedIdx].post_index === evalItem.post_index + 1) {
+        minusOneShiftMatchCount++;
+      }
     }
   }
+
+  // Pass 3: Wording drift fallback on exact post_index (never cross-wire when prior_issue names a different Post K)
+  for (let eIdx = 0; eIdx < issue_evaluations.length; eIdx++) {
+    if (matchedEvalIndices.has(eIdx)) continue;
+    const evalItem = issue_evaluations[eIdx];
+    const explicitIdx = extractExplicitPostIndex(evalItem.prior_issue);
+    if (explicitIdx !== undefined && explicitIdx !== evalItem.post_index) {
+      continue;
+    }
+
+    for (const idx of remainingIndices) {
+      if (priorActionableCritiques[idx].post_index === evalItem.post_index) {
+        remainingIndices.delete(idx);
+        matchedPriorIndices.set(idx, evalItem);
+        matchedEvalIndices.add(eIdx);
+        exactIndexMatchCount++;
+        break;
+      }
+    }
+  }
+
+  const isGlobalZeroBasedShift =
+    exactIndexMatchCount === 0 &&
+    minusOneShiftMatchCount > 0 &&
+    minusOneShiftMatchCount === matchedPriorIndices.size;
 
   const unresolvedEvaluations: AuditPostCritique[] = [];
   let resolvedCount = 0;
@@ -1659,10 +1857,20 @@ export function processDifferentialEvaluation(
     if (evaluation && evaluation.status === "resolved") {
       resolvedCount++;
     } else {
+      const rawPriorFix = (prior.fix_directive || "").trim();
+      const baseFix = rawPriorFix.includes(UNRESOLVED_GAP_MARKER)
+        ? rawPriorFix.slice(0, rawPriorFix.indexOf(UNRESOLVED_GAP_MARKER)).trim()
+        : rawPriorFix;
+      const reasoningNote = (evaluation?.reasoning || "").trim();
+      const nextFixDirective =
+        baseFix && reasoningNote && !baseFix.includes(reasoningNote)
+          ? `${baseFix}${UNRESOLVED_GAP_MARKER}${reasoningNote}`
+          : baseFix || reasoningNote || "Resolve defect from prior iteration.";
+
       unresolvedEvaluations.push({
         post_index: prior.post_index,
         critique: prior.critique,
-        fix_directive: prior.fix_directive || evaluation?.reasoning || "Resolve defect from prior iteration.",
+        fix_directive: nextFixDirective,
         status: "unresolved" as const,
       });
     }
@@ -1715,17 +1923,37 @@ export function processDifferentialEvaluation(
   };
 
   for (const v of new_violations) {
-    if (typeof v.post_index !== "number" || v.post_index < 1 || v.post_index > threadDraft.length) {
+    if (typeof v.post_index !== "number" || !Number.isInteger(v.post_index)) {
       continue;
     }
-    const postText = threadDraft[v.post_index - 1] || "";
+    const explicitLeadingIdx = extractExplicitPostIndex(v.critique);
+    let resolvedPostIndex = v.post_index;
+    if (
+      explicitLeadingIdx !== undefined &&
+      explicitLeadingIdx <= threadDraft.length &&
+      v.post_index === explicitLeadingIdx - 1
+    ) {
+      resolvedPostIndex = explicitLeadingIdx;
+    } else if (
+      isGlobalZeroBasedShift &&
+      explicitLeadingIdx === undefined &&
+      v.post_index >= 0 &&
+      v.post_index + 1 <= threadDraft.length
+    ) {
+      resolvedPostIndex = v.post_index + 1;
+    }
+
+    if (resolvedPostIndex < 1 || resolvedPostIndex > threadDraft.length) {
+      continue;
+    }
+    const postText = threadDraft[resolvedPostIndex - 1] || "";
     const vType = (v.violation_type || "").toLowerCase().trim();
     const customFix = (v.fix_directive || "").trim();
 
     if (MECHANICAL_VIOLATION_TYPES.has(vType)) {
       if (verifyMechanicalViolation(postText, vType)) {
         recordVerifiedViolation({
-          post_index: v.post_index,
+          post_index: resolvedPostIndex,
           vType,
           critique: v.critique,
           fix_directive: customFix || `Remove ${vType} violation immediately.`,
@@ -1741,7 +1969,7 @@ export function processDifferentialEvaluation(
 
     if (THREAD_WIDE_SEMANTIC_VIOLATIONS.has(vType)) {
       recordVerifiedViolation({
-        post_index: v.post_index,
+        post_index: resolvedPostIndex,
         vType,
         critique: v.critique,
         fix_directive: customFix || v.critique || `Resolve ${vType} immediately.`,
@@ -1749,9 +1977,9 @@ export function processDifferentialEvaluation(
       continue;
     }
 
-    if (EDIT_SCOPED_SEMANTIC_VIOLATIONS.has(vType) && editablePostSet.has(v.post_index)) {
+    if (EDIT_SCOPED_SEMANTIC_VIOLATIONS.has(vType) && editablePostSet.has(resolvedPostIndex)) {
       recordVerifiedViolation({
-        post_index: v.post_index,
+        post_index: resolvedPostIndex,
         vType,
         critique: v.critique,
         fix_directive: customFix || v.critique || `Resolve ${vType} in edited post.`,

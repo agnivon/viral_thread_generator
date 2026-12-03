@@ -168,22 +168,23 @@ function extractErrorDetails(error: unknown): {
 }
 
 export const CIRCUIT_COOLDOWNS = {
-  RATE_LIMIT_429: 12 * 60 * 60 * 1000, // 12 hours
-  SERVICE_UNAVAILABLE_503: 1 * 60 * 60 * 1000, // 1 hour
+  RATE_LIMIT_429: 12 * 60 * 60 * 1000, // 12 hours (per-key quota exhaustion)
+  SERVICE_UNAVAILABLE_503: 15 * 60 * 1000, // 15 minutes (model-wide capacity spike)
   AUTH_ERROR_401_403: 12 * 60 * 60 * 1000, // 12 hours
   SERVER_ERROR_500_502: 10 * 60 * 1000, // 10 mins
   CONTEXT_LIMIT_400: 0,
-  TIMEOUT: 0,
+  TIMEOUT: 5 * 60 * 1000, // 5 minutes (skip stalled model across sibling keys & downstream nodes)
   UNKNOWN: 0,
 } as const;
 
 /**
  * Classifies model invocation errors based on operational rules:
  * - 429: skip key+model combination (cooldown 12h)
- * - 503: skip key+model combination (cooldown 1h)
+ * - 503: skip model globally (cooldown 15m; capacity/high-demand spikes affect all keys on a model)
  * - 401/403: skip key (cooldown 12h)
  * - 500/502: skip model (cooldown 10m)
  * - 400 Context Length: skip model (per-request)
+ * - Timeout: skip model (cooldown 5m)
  */
 export function classifyModelError(error: unknown): ModelErrorClassification {
   const { status, code, message } = extractErrorDetails(error);
@@ -208,7 +209,7 @@ export function classifyModelError(error: unknown): ModelErrorClassification {
     };
   }
 
-  // 2. 503 Service Unavailable / Model Overloaded -> Skip Key+Model Combination (1 hour)
+  // 2. 503 Service Unavailable / Model Overloaded -> Skip Model Globally (15 minutes)
   const is503Status = status === 503;
   const is503Message =
     /\b(service\s*unavailable|model\s*(?:is\s*)?overloaded|(?:experiencing\s*)?high\s*demand|spikes\s*in\s*demand|temporarily\s*overloaded)\b/i.test(message) ||
@@ -221,7 +222,7 @@ export function classifyModelError(error: unknown): ModelErrorClassification {
       status: status ?? 503,
       code,
       category: "SERVICE_UNAVAILABLE_503",
-      skipScope: "key_model",
+      skipScope: "model",
       cooldownMs: CIRCUIT_COOLDOWNS.SERVICE_UNAVAILABLE_503,
       reason: `503 Service Unavailable / Overloaded: ${message.slice(0, 100)}`,
     };
@@ -280,14 +281,18 @@ export function classifyModelError(error: unknown): ModelErrorClassification {
     };
   }
 
-  // 6. Generic Timeout Error
-  if (/\b(timeout|timed out)\b/i.test(message) || code === "ETIMEDOUT") {
+  // 6. Timeout Error (Model Timeout / network headers timeout) -> Skip Model (5 minutes)
+  if (
+    /\b(timeout|timed out)\b/i.test(message) ||
+    code === "ETIMEDOUT" ||
+    code === "UND_ERR_HEADERS_TIMEOUT"
+  ) {
     return {
       status,
       code,
       category: "TIMEOUT",
-      skipScope: "none",
-      cooldownMs: 0,
+      skipScope: "model",
+      cooldownMs: CIRCUIT_COOLDOWNS.TIMEOUT,
       reason: `Timeout: ${message.slice(0, 100)}`,
     };
   }

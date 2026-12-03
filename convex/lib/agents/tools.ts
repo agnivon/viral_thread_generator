@@ -2,7 +2,7 @@
 
 import { tool } from "@langchain/core/tools";
 import { z } from "zod";
-import { BANNED_ENGAGEMENT_PHRASES } from "./utils.js";
+import { findBannedPhraseMatch } from "./utils.js";
 
 export interface ThreadValidationOptions {
   thread_draft: string[];
@@ -15,8 +15,6 @@ export function validateThreadDraftContent(options: ThreadValidationOptions): { 
   const errors: string[] = [];
   let over280Count = 0;
   const over280Indices: number[] = [];
-
-  const banned_phrases = BANNED_ENGAGEMENT_PHRASES;
 
   // 5. Thread Length Validation (The 9-Post Rule)
   if (thread_draft.length > 9) {
@@ -57,12 +55,10 @@ export function validateThreadDraftContent(options: ThreadValidationOptions): { 
       errors.push(`Post ${index + 1} (${position}) contains invalid markdown or em dash characters (${foundFormatting.join(", ")}). Remove all markdown formatting (bold, italic, headers, code blocks) and em dashes.`);
     }
 
-    // 4. Exact-Match Banned Phrase Validation
-    const postLower = post.toLowerCase();
-    for (const phrase of banned_phrases) {
-      if (postLower.includes(phrase)) {
-        errors.push(`Post ${index + 1} (${position}) contains banned engagement phrase: "${phrase}".`);
-      }
+    // 4. Exact-Match & Template Slop Banned Phrase Validation
+    const matchedPhrase = findBannedPhraseMatch(post);
+    if (matchedPhrase) {
+      errors.push(`Post ${index + 1} (${position}) contains banned engagement phrase: "${matchedPhrase}".`);
     }
 
     // Check for raw hyperlinks (URLs) - strictly forbidden everywhere in the thread

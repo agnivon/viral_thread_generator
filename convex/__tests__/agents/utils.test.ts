@@ -917,7 +917,17 @@ test("calculateMonotonicScore - guarantees Score_N >= Score_{N-1} and passes >= 
   });
   expect(approvedResolution).toBe(88);
 
-  // Case 2: Full resolution with already high previous score adds +10 floor
+  // Explicit >= 85 suggestedScore with higher previousScore preserves previousScore without +10 inflation to 100
+  const polishPassNoInflation = calculateMonotonicScore({
+    previousScore: 95,
+    suggestedScore: 88,
+    totalIssues: 1,
+    resolvedCount: 1,
+    hasNewViolations: false,
+  });
+  expect(polishPassNoInflation).toBe(95);
+
+  // Case 2: Full resolution with already high previous score without suggestedScore falls back to +10 floor
   const highResolution = calculateMonotonicScore({
     previousScore: 85,
     totalIssues: 1,
@@ -1550,6 +1560,128 @@ test("buildHookWriterContext - emits HOOK when Post 1 is unflagged and HOOK_OVER
   expect(overrideText).toContain("<HOOK_OVERRIDE_REQUIRED>");
   expect(overrideText).not.toContain("<HOOK>\n");
   expect(overrideText).toContain("Override any \"The Hook is Law\"");
+});
+
+test("buildAgents - relaxes DeepSeek providerStrategy additionalProperties for benign extra keys while rejecting missing required fields", async () => {
+  const { BaseChatModel } = await import("@langchain/core/language_models/chat_models");
+  const { attachModelIdentity } = await import("../../lib/agents/circuitBreaker");
+  const { providerStrategy } = await import("langchain");
+  const { z } = await import("zod");
+
+  const schema = z.object({
+    overall_critique: z.string(),
+    issue_evaluations: z.array(
+      z.object({
+        post_index: z.number(),
+        prior_issue: z.string(),
+        status: z.enum(["resolved", "unresolved"]),
+        reasoning: z.string(),
+      })
+    ),
+    suggested_score: z.number(),
+  });
+
+  class DeepSeekExtraKeyModel extends BaseChatModel {
+    private readonly payload: string;
+    constructor(payload: string) {
+      super({});
+      this.payload = payload;
+    }
+    _llmType(): string { return "deepseek_mock"; }
+    bindTools(): this { return this; }
+    async _generate(): Promise<ChatResult> { throw new Error("Unused"); }
+    override async invoke(): Promise<AIMessageChunk> {
+      return new AIMessageChunk({ content: this.payload });
+    }
+  }
+
+  // Case 1: Benign top-level "type": "json_object", nested "status_reason", and markdown fences all succeed
+  const dsValid = attachModelIdentity(
+    new DeepSeekExtraKeyModel(
+      "```json\n" +
+        JSON.stringify({
+          type: "json_object",
+          overall_critique: "Clean fix.",
+          issue_evaluations: [
+            {
+              post_index: 5,
+              prior_issue: "Checklist",
+              status: "resolved",
+              reasoning: "Replaced with consequence.",
+              status_reason: "Resolved",
+            },
+          ],
+          suggested_score: 88,
+        }) +
+        "\n```"
+    ),
+    { provider: "deepseek", keyGroup: "DEEPSEEK_API_KEY", modelId: "deepseek-flash" }
+  );
+
+  const agentsValid = buildAgents([dsValid], {
+    systemPrompt: "Audit thread.",
+    responseFormat: { deepseek: providerStrategy(schema) },
+  });
+  const res = await invokeWithFallbacks(agentsValid, { messages: [{ role: "user", content: "go" }] });
+  expect(res.structuredResponse).toMatchObject({
+    overall_critique: "Clean fix.",
+    suggested_score: 88,
+  });
+
+  // Case 2: Missing required field still throws StructuredOutputParsingError
+  const dsInvalid = attachModelIdentity(
+    new DeepSeekExtraKeyModel(JSON.stringify({ type: "json_object", overall_critique: "Incomplete" })),
+    { provider: "deepseek", keyGroup: "DEEPSEEK_API_KEY", modelId: "deepseek-flash" }
+  );
+  const agentsInvalid = buildAgents([dsInvalid], {
+    systemPrompt: "Audit thread.",
+    responseFormat: { deepseek: providerStrategy(schema) },
+  });
+  await expect(
+    invokeWithFallbacks(agentsInvalid, { messages: [{ role: "user", content: "go" }] })
+  ).rejects.toThrow(/Failed to parse structured output/);
+});
+
+test("invokeWithFallbacks - trips model globally on 503 high-demand and Model Timeout so sibling keys on same model are skipped", async () => {
+  const { attachModelIdentity, modelCircuitBreaker } = await import("../../lib/agents/circuitBreaker");
+  modelCircuitBreaker.reset();
+
+  const k1HighDemand: FallbackRunnable = {
+    invoke: vi.fn().mockRejectedValue(new Error("This model is currently experiencing high demand.")),
+  };
+  attachModelIdentity(k1HighDemand, { provider: "google", keyGroup: "GOOGLE_API_KEY", modelId: "gemini-3.8-flash" });
+
+  const k2SameModel: FallbackRunnable = {
+    invoke: vi.fn().mockResolvedValue({ text: "should be skipped" }),
+  };
+  attachModelIdentity(k2SameModel, { provider: "google", keyGroup: "GOOGLE_API_KEY2", modelId: "gemini-3.8-flash" });
+
+  const timedOutK1: FallbackRunnable = {
+    invoke: vi.fn().mockRejectedValue(new Error("[Model Timeout] Model at index 2 timed out after 75000ms")),
+  };
+  attachModelIdentity(timedOutK1, { provider: "google", keyGroup: "GOOGLE_API_KEY", modelId: "gemini-3.6-flash" });
+
+  const timedOutK2SameModel: FallbackRunnable = {
+    invoke: vi.fn().mockResolvedValue({ text: "should also be skipped after timeout" }),
+  };
+  attachModelIdentity(timedOutK2SameModel, { provider: "google", keyGroup: "GOOGLE_API_KEY2", modelId: "gemini-3.6-flash" });
+
+  const healthyFallback: FallbackRunnable = {
+    invoke: vi.fn().mockResolvedValue({ text: "deepseek ok" }),
+  };
+  attachModelIdentity(healthyFallback, { provider: "deepseek", keyGroup: "DEEPSEEK_API_KEY", modelId: "deepseek-flash" });
+
+  const res = await invokeWithFallbacks(
+    [k1HighDemand, k2SameModel, timedOutK1, timedOutK2SameModel, healthyFallback],
+    { prompt: "test" }
+  );
+
+  expect(res).toEqual({ text: "deepseek ok" });
+  expect(k1HighDemand.invoke).toHaveBeenCalledTimes(1);
+  expect(k2SameModel.invoke).not.toHaveBeenCalled();
+  expect(timedOutK1.invoke).toHaveBeenCalledTimes(1);
+  expect(timedOutK2SameModel.invoke).not.toHaveBeenCalled();
+  expect(healthyFallback.invoke).toHaveBeenCalledTimes(1);
 });
 
 

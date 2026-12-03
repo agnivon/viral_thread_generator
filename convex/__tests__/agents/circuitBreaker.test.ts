@@ -31,24 +31,32 @@ describe("classifyModelError", () => {
     expect(c3.category).toBe("RATE_LIMIT_429");
   });
 
-  it("classifies 503 errors as skipScope: key_model with 1h cooldown", () => {
+  it("classifies 503 and Google high-demand errors as skipScope: model with 15m cooldown", () => {
     const errStatus = { status: 503, message: "Service Unavailable" };
     const c1 = classifyModelError(errStatus);
-    expect(c1.skipScope).toBe("key_model");
+    expect(c1.skipScope).toBe("model");
     expect(c1.category).toBe("SERVICE_UNAVAILABLE_503");
     expect(c1.cooldownMs).toBe(CIRCUIT_COOLDOWNS.SERVICE_UNAVAILABLE_503);
 
     const errOverloaded = new Error("The model is overloaded. Please try again later.");
     const c2 = classifyModelError(errOverloaded);
-    expect(c2.skipScope).toBe("key_model");
+    expect(c2.skipScope).toBe("model");
     expect(c2.category).toBe("SERVICE_UNAVAILABLE_503");
 
     // Google Gemini high demand message
     const errHighDemand = new Error("This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.");
     const c3 = classifyModelError(errHighDemand);
-    expect(c3.skipScope).toBe("key_model");
+    expect(c3.skipScope).toBe("model");
     expect(c3.category).toBe("SERVICE_UNAVAILABLE_503");
     expect(c3.cooldownMs).toBe(CIRCUIT_COOLDOWNS.SERVICE_UNAVAILABLE_503);
+  });
+
+  it("classifies timeout errors as skipScope: model with 5m cooldown", () => {
+    const errTimeout = new Error("[Model Timeout] Model at index 0 timed out after 60000ms");
+    const c = classifyModelError(errTimeout);
+    expect(c.category).toBe("TIMEOUT");
+    expect(c.skipScope).toBe("model");
+    expect(c.cooldownMs).toBe(CIRCUIT_COOLDOWNS.TIMEOUT);
   });
 
   it("classifies 401/403 auth errors as skipScope: key with 12h cooldown", () => {
@@ -179,19 +187,31 @@ describe("ModelCircuitBreaker", () => {
     expect(statusExpired.available).toBe(true);
   });
 
-  it("trips (key, model) combination on 503, recovering after 1 hour", () => {
+  it("trips model globally across keys on 503, recovering after 15 minutes", () => {
     const now = 1000000;
-    cb.recordFailure(gemini38Key1, { status: 503, message: "Model is overloaded" }, now);
+    cb.recordFailure(gemini38Key1, { status: 503, message: "This model is currently experiencing high demand." }, now);
 
-    // gemini-3.8-flash on Key 1 should be unavailable
+    // gemini-3.8-flash on BOTH Key 1 and Key 2 should be unavailable (model-wide capacity spike)
     expect(cb.isAvailable(gemini38Key1, now + 1000).available).toBe(false);
+    expect(cb.isAvailable(gemini38Key2, now + 1000).available).toBe(false);
     // Other models on Key 1 remain available
     expect(cb.isAvailable(gemini36Key1, now + 1000).available).toBe(true);
-    // Same model on Key 2 remains available
-    expect(cb.isAvailable(gemini38Key2, now + 1000).available).toBe(true);
 
-    // After cooldown (1 hour), gemini-3.8 on Key 1 recovers
-    expect(cb.isAvailable(gemini38Key1, now + 60 * 60 * 1000 + 1000).available).toBe(true);
+    // After cooldown (15 minutes), gemini-3.8 recovers on both keys
+    expect(cb.isAvailable(gemini38Key1, now + CIRCUIT_COOLDOWNS.SERVICE_UNAVAILABLE_503 + 1000).available).toBe(true);
+    expect(cb.isAvailable(gemini38Key2, now + CIRCUIT_COOLDOWNS.SERVICE_UNAVAILABLE_503 + 1000).available).toBe(true);
+  });
+
+  it("trips model globally on TIMEOUT for 5 minutes without tripping other models", () => {
+    const now = 1000000;
+    cb.recordFailure(gemini38Key1, new Error("[Model Timeout] Model at index 0 timed out after 60000ms"), now);
+
+    expect(cb.isAvailable(gemini38Key1, now + 1000).available).toBe(false);
+    expect(cb.isAvailable(gemini38Key2, now + 1000).available).toBe(false);
+    expect(cb.isAvailable(gemini36Key1, now + 1000).available).toBe(true);
+
+    // Recovers after 5-minute timeout cooldown
+    expect(cb.isAvailable(gemini38Key1, now + CIRCUIT_COOLDOWNS.TIMEOUT + 1000).available).toBe(true);
   });
 
   it("trips key on 401/403, marking all models using that key as unavailable", () => {

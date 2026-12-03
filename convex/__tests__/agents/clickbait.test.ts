@@ -92,9 +92,10 @@ describe("Clickbait Agent - Prompts Integrity & Cognitive Architecture", () => {
     expect(CLICKBAIT_HOOK_PROMPT).toContain("ZERO URLS");
   });
 
-  it("CLIFFHANGER_WRITER_PROMPT mandates the Dopamine Cliffhanger Cascade and Micro-Cliffhangers", () => {
+  it("CLIFFHANGER_WRITER_PROMPT mandates the Dopamine Cliffhanger Cascade and story-specific open loops", () => {
     expect(CLIFFHANGER_WRITER_PROMPT).toContain("THE DOPAMINE CLIFFHANGER CASCADE");
-    expect(CLIFFHANGER_WRITER_PROMPT).toContain("MICRO-CLIFFHANGER ENDINGS");
+    expect(CLIFFHANGER_WRITER_PROMPT).toContain("STORY-SPECIFIC OPEN LOOPS");
+    expect(CLIFFHANGER_WRITER_PROMPT).toContain("NEVER use canned template fillers");
     expect(CLIFFHANGER_WRITER_PROMPT).toContain("ZERO EM DASHES");
     expect(CLIFFHANGER_WRITER_PROMPT).toContain("ATOMIC SCREENSHOT RULE");
   });

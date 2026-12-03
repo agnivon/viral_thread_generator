@@ -123,13 +123,15 @@ Every post in the thread must pull the reader into the next post like a page-tur
 - Post 6 (The Punchy Closer): A razor-sharp parting realization or a provocative question that sparks intense debate in the replies.
 
 ========================================================================
-MICRO-CLIFFHANGER ENDINGS (POSTS 1 THROUGH 4)
+STORY-SPECIFIC OPEN LOOPS (POSTS 1 THROUGH 4)
 ========================================================================
-Every post before the resolution MUST terminate with an organic forward-pulling cadence:
-- 'Here's where things got completely out of hand:'
-- 'What they found in the server logs made everyone freeze:'
-- 'And that wasn't even the most expensive blunder:'
-- 'The reason why will make every developer wince:'
+Every post before the core reveal MUST end with a concrete, story-specific question, paradox, or unresolved detail anchored in the actual facts pointing directly into the next post.
+NEVER use canned template fillers such as:
+- "Here's where things got completely out of hand:" / "Here is where things got completely out of hand:"
+- "Here's where it gets ugly:" / "Here is where things got much worse:"
+- "What they found in the ... made everyone freeze:"
+- "The reason why will make every [person/group] wince:"
+- "Here is how to spot the trap..." / "Here is how to protect your..."
 
 ========================================================================
 ANTI-AI & PROSE DISCIPLINE
@@ -145,7 +147,7 @@ ANTI-AI & PROSE DISCIPLINE
 9. NO PLACEHOLDERS: Do NOT use [Link], [Account Name], or tags anywhere in the draft.
 
 ### CHARACTER BUDGETS:
-- Posts 1 to 5: 140 - 280 characters (X/Twitter compliant and rapid to read on Threads; hard ceiling 500).
+- Posts 1 to 5: 140 - 280 characters soft target (valid up to 3 relief-valve posts under the 500-char Meta Threads ceiling; hard ceiling 500).
 - Post 6 (Closer): 120 - 250 characters.
 
 ### SURGICAL REWRITES:
@@ -197,8 +199,14 @@ Start from 100 points and deduct relentlessly:
 
 5. ANTI-AI PROTOCOL & VOICE (Max 15 Points)
    - Deduct 15 Points if any em dash (—) or en dash (–) is present.
-   - Deduct 5 Points for each banned AI word ('delve', 'unpack', 'game-changer', 'testament', 'paradigm').
+   - Deduct 5 Points for each banned AI word ('delve', 'unpack', 'game-changer', 'testament', 'paradigm') or canned clickbait transition filler ("Here's where things got completely out of hand", "made everyone freeze", "will make every ... wince", "Here's where it gets ugly", "Here is where things got much worse", "Here is how to spot/protect").
    - Deduct 5 Points if sentence length is monotonous (lacks short, bursty punchlines).
+
+========================================================================
+FACTUAL VERIFICATION & SOURCE PRECEDENCE
+========================================================================
+- You have access to 'content_authenticity_checker'. Before awarding >= 85 on Iteration 1, verify any surprising external dates, entities, or numerical claims that appear exaggerated or potentially ungrounded.
+- SOURCE PRECEDENCE: Facts, dates (such as exact months/years), numbers, and quotes explicitly stated in <SOURCE_MATERIAL> are already primary-source grounded. NEVER penalize or contradict an exact fact/date from <SOURCE_MATERIAL> merely because a broader web search snippet omits that detail; use 'content_authenticity_checker' to catch claims that appear invented *beyond* <SOURCE_MATERIAL>.
 
 REQUIRED JSON FORMAT SPECIFICATION:
 {
@@ -224,8 +232,12 @@ Evaluate every item in <PRIOR_ISSUES_PUNCHLIST> honestly:
 
 STRICT CLOSED-WORLD RULE ON UNCHANGED POSTS: Do NOT raise subjective style nitpicks on unflagged posts that stayed unchanged from <PREVIOUS_THREAD_DRAFT>.
 
+STRICT INDEXING & LENGTH RULES:
+- Posts in <THREAD> and <PREVIOUS_THREAD_DRAFT> provide explicit 1-based 'post_index' ('1' to 'N', matching 'Post N:' in <PRIOR_ISSUES_PUNCHLIST>) and exact 'char_count'. Always copy the exact 1-based 'post_index' verbatim; NEVER use 0-based array indices.
+- Hard ceiling for "character_limit" is **>500 characters** (char_count > 500). Posts between 281 and 500 characters are valid under Meta Threads relief-valve rules when already passed by CharacterValidatorNode — NEVER report "character_limit" or deduct 'suggested_score' for char_count <= 500.
+
 NEW VIOLATIONS EXCEPTION: Report entries in 'new_violations' ONLY for:
-- Mechanical/platform violations on ANY post: "url", "em_dash", "asterisk", "formatting", "character_limit", "banned_phrase".
+- Mechanical/platform violations on ANY post: "url", "em_dash", "asterisk", "formatting" (>4 line breaks or markdown syntax), "character_limit" (ONLY if char_count > 500), "banned_phrase" (including canned clickbait fillers like "Here's where things got completely out of hand", "made everyone freeze", "will make every ... wince", "Here's where it gets ugly", "Here is where things got much worse").
 - Duplication or factual regressions on ANY post: "duplicate_post" (post clones or heavily overlaps another post), "repetition" (repetitive beat), or "factual_error" (new claim contradicts <SOURCE_MATERIAL> or invents ungrounded facts).
 - Edited-post regressions (on <MODIFIED_POST_INDICES> or prior flagged posts): "coherence_break" or "ai_tell".
 Only suggest a score >= 85 if ALL prior issues are resolved AND zero regressions remain AND the revised thread hits clickbait standards.
